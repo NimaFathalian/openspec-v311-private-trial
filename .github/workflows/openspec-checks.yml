@@ -14,6 +14,22 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Scan proposed commits for secrets
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          GITLEAKS_CONFIG_TOML: |
+            [extend]
+            useDefault = true
+        run: |
+          curl -fsSL --retry 3 -o scan.tgz "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  scan.tgz" | sha256sum --check --quiet
+          tar -xzf scan.tgz gitleaks
+          ./gitleaks git --redact --no-banner --ignore-gitleaks-allow --gitleaks-ignore-path "$RUNNER_TEMP" \
+            --log-opts="${BASE:?}..HEAD" "$GITHUB_WORKSPACE"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -51,6 +67,24 @@ jobs:
           if grep -Fiq -f <(printf '%s\n' '.github/' "$rules") <<< "$files" || [[ $(wc -l <<< "$files") -ge 300 ]]; then
             warn "Sensitive path or large diff. Verify scope, failure handling and rollback."
           fi
+          # A retired capability needs a corresponding archived change. A rename counts as removal.
+          removed=$(git diff --no-renames --diff-filter=DT --name-only "$BASE" HEAD -- 'openspec/specs/*/spec.md')
+          if [[ -n "$removed" ]]; then
+            warn "Current specification removed. Check the archived decision and the remaining coverage."
+            while IFS= read -r spec; do
+              delta=$(git diff --diff-filter=A --no-renames -U0 "$BASE" HEAD -- "openspec/changes/archive/*/${spec#openspec/}")
+              if ! grep -Eq '^\+## (REMOVED|RENAMED) Requirements[[:space:]]*$' <<< "$delta"; then
+                echo "::error::Missing archived removal or rename for a deleted specification."; exit 1
+              fi
+            done <<< "$removed"
+          fi
+          if git diff --no-renames -U0 "$BASE" HEAD -- 'openspec/specs/*/spec.md' | grep -E '^-### Requirement:' >/dev/null; then
+            warn "Requirement removed or renamed. Verify intent and regression coverage."
+          fi
+          if git diff -U0 "$BASE" HEAD -- '*.css' '*.scss' '*.sass' '*.less' |
+            grep -Ei '^\+.*((display|pointer-events)[[:space:]]*:[[:space:]]*none|visibility[[:space:]]*:[[:space:]]*hidden|opacity[[:space:]]*:[[:space:]]*(0+([.]0*)?|[.]0+)([^.0-9]|$))' >/dev/null; then
+            warn "Styles may hide or disable controls. Verify actions, focus and error messages."
+          fi
           changed=$(git diff --no-renames --name-only --diff-filter=DMT "$BASE" HEAD -- . ':!openspec')
           if grep -Eq '(^|[/_.-])(__tests__|[Tt]ests?|[Ss]pecs?)([/_.-]|$)|(Tests?|Specs?)\.' <<< "$changed"; then
             warn "Existing tests changed or were removed. Compare assertions and coverage."
@@ -68,7 +102,7 @@ jobs:
         run: |
           if [[ -z "${PROJECT_CHECK//[[:space:]]/}" ]]; then
             if git cat-file -e "$BASE:.github/workflows/openspec-checks.yml" 2>/dev/null ||
-              ! git diff --quiet "$BASE" HEAD -- . ':!AGENTS.md' ':!CLAUDE.md' ':!GEMINI.md' ':!openspec/config.yaml' ':!.github/workflows/owner-review.yml' ':!.github/workflows/openspec-checks.yml' ':!.github/risky-paths.txt' ':!.claude/skills/flow/SKILL.md'; then
+              ! git diff --quiet "$BASE" HEAD -- . ':!AGENTS.md' ':!CLAUDE.md' ':!GEMINI.md' ':!openspec/config.yaml' ':!.github/workflows/owner-review.yml' ':!.github/workflows/openspec-checks.yml' ':!.github/risky-paths.txt' ':!.github/node-check.mjs' ':!.claude/skills/flow/SKILL.md'; then
               echo "::error::Set PROJECT_CHECK in GitHub Actions repository variables."; exit 1
             fi
             echo "Initial setup only. No application tested." >> "$GITHUB_STEP_SUMMARY"
@@ -76,6 +110,10 @@ jobs:
           fi
           out=$(mktemp -d "$RUNNER_TEMP/solo.XXXXXXXX")
           export TEST_REPORT="$out/tests.xml"
+          # Upgrade the previous stock Node command. Preserve custom commands.
+          if [[ "$PROJECT_CHECK" == 'npm ci && node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination="$TEST_REPORT"' ]]; then
+            PROJECT_CHECK='npm ci && node .github/node-check.mjs'
+          fi
           bash -eo pipefail -c "$PROJECT_CHECK"
           python3 -I - <<'PY'
           import os, pathlib, xml.etree.ElementTree as ET
@@ -92,7 +130,7 @@ jobs:
           skipped = sum(c.find("skipped") is not None or c.get("status") in ("notrun", "disabled", "skipped") for c in cases)
           if len(cases) == skipped:
               raise SystemExit("::error::No executed tests. Empty and entirely skipped suites are blocked.")
-          counts = f"{len(cases)-skipped} executed, {skipped} skipped"
+          counts = f"JUnit cases — {len(cases)-skipped} executed, {skipped} skipped"
           print(("::warning::" if skipped else "") + counts)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               print(counts, file=out)
