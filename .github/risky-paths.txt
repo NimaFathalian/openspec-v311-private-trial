@@ -1,0 +1,30 @@
+# Owner maintained. One case-insensitive literal fragment per line.
+# Add the names used in your project for sensitive code and data.
+.github/
+.claude/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+auth/
+auth.
+auth-
+auth_
+authservice
+authenticat
+authoriz
+authoris
+oauth
+login
+permission
+role
+customer
+personal
+private_data
+secret
+payment
+billing
+checkout
+migration
+infra/
+.terraform/
+.sql

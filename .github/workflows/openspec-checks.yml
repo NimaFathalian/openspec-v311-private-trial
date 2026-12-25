@@ -1,0 +1,108 @@
+name: Check proposed changes
+run-name: PR ${{ github.event.number }} head ${{ github.event.pull_request.head.sha }} base ${{ github.event.pull_request.base.sha }}
+on: pull_request
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: OpenSpec and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install OpenSpec
+        working-directory: ${{ runner.temp }}
+        run: npm install -g --ignore-scripts @fission-ai/openspec@2.4.2
+      - name: Validate specs and flag changes for the owner
+        shell: bash
+        env:
+          OPENSPEC_TELEMETRY: "0"
+          BASE: ${{ github.event.pull_request.base.sha }}
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          git cat-file -e "${BASE:?Missing PR base}^{commit}"
+          marker=$(git rev-list --full-history -1 "$BASE..HEAD" -- .openspec-try)
+          if [[ "${BRANCH,,}" == try/* || -n "$marker" ]] || git cat-file -e HEAD:.openspec-try 2>/dev/null; then
+            echo "::error::Experiment. Use keep on a new branch from the trusted base."; exit 1
+          fi
+          openspec validate --all --strict --no-interactive
+          openspec validate --archived --strict --no-interactive
+          git diff --no-renames --exit-code --diff-filter=DMT "$BASE" HEAD -- openspec/changes/archive
+          git diff --stat "$BASE" HEAD
+          files=$(git -c core.quotePath=false diff --no-renames --name-only "$BASE" HEAD)
+          policy=.github/risky-paths.txt
+          [[ -f "$policy" && ! -L "$policy" ]] || { echo "::error::Missing risk list"; exit 1; }
+          read_rules() { git show "$1:$policy" | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//;/^(#|$)/d'; }
+          rules=$(read_rules HEAD)
+          [[ -n "$rules" ]] || { echo "::error::Empty risk list"; exit 1; }
+          if git cat-file -e "$BASE:$policy" 2>/dev/null; then
+            prior=$(read_rules "$BASE")
+            rules+=$'\n'"$prior"
+          fi
+          warn() { echo "::warning::$1"; echo "- **$1**" >> "$GITHUB_STEP_SUMMARY"; }
+          if grep -Fiq -f <(printf '%s\n' '.github/' "$rules") <<< "$files" || [[ $(wc -l <<< "$files") -ge 300 ]]; then
+            warn "Sensitive path or large diff. Verify scope, failure handling and rollback."
+          fi
+          changed=$(git diff --no-renames --name-only --diff-filter=DMT "$BASE" HEAD -- . ':!openspec')
+          if grep -Eq '(^|[/_.-])(__tests__|[Tt]ests?|[Ss]pecs?)([/_.-]|$)|(Tests?|Specs?)\.' <<< "$changed"; then
+            warn "Existing tests changed or were removed. Compare assertions and coverage."
+          fi
+          code=$(git diff --no-renames --name-only "$BASE" HEAD -- . ':!openspec' ':!*.md' ':!.github' ':!.claude' ':!*.css' ':!*.scss' ':!*.sass' ':!*.less' ':!*.svg' ':!*.png' ':!*.jpg' ':!*.jpeg' ':!*.webp')
+          if [[ -n "$code" ]] && git diff --quiet "$BASE" HEAD -- openspec/specs; then
+            warn "Code changed without a spec update. Confirm that agreed behavior is unchanged."
+          fi
+      - name: Run project checks
+        shell: bash
+        env:
+          PROJECT_CHECK: ${{ vars.PROJECT_CHECK }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ -z "${PROJECT_CHECK//[[:space:]]/}" ]]; then
+            if git cat-file -e "$BASE:.github/workflows/openspec-checks.yml" 2>/dev/null ||
+              ! git diff --quiet "$BASE" HEAD -- . ':!AGENTS.md' ':!CLAUDE.md' ':!GEMINI.md' ':!openspec/config.yaml' ':!.github/workflows/owner-review.yml' ':!.github/workflows/openspec-checks.yml' ':!.github/risky-paths.txt' ':!.claude/skills/flow/SKILL.md'; then
+              echo "::error::Set PROJECT_CHECK in GitHub Actions repository variables."; exit 1
+            fi
+            echo "Initial setup only. No application tested." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          out=$(mktemp -d "$RUNNER_TEMP/solo.XXXXXXXX")
+          export TEST_REPORT="$out/tests.xml"
+          bash -eo pipefail -c "$PROJECT_CHECK"
+          python3 -I - <<'PY'
+          import os, pathlib, xml.etree.ElementTree as ET
+          report = pathlib.Path(os.environ["TEST_REPORT"])
+          if report.is_symlink() or not report.is_file() or not report.stat().st_size:
+              raise SystemExit("::error::Missing JUnit XML. Write the test results to $TEST_REPORT.")
+          root = ET.parse(report).getroot()
+          if root.tag not in ("testsuite", "testsuites") or root.findall(".//failure") or root.findall(".//error"):
+              raise SystemExit("::error::Invalid or failing test report.")
+          for suite in root.iter():
+              if suite.tag in ("testsuite", "testsuites") and any(int(suite.get(k, 0)) for k in ("failures", "errors")):
+                  raise SystemExit("::error::Test suite reported failures.")
+          cases = list(root.iter("testcase"))
+          skipped = sum(c.find("skipped") is not None or c.get("status") in ("notrun", "disabled", "skipped") for c in cases)
+          if len(cases) == skipped:
+              raise SystemExit("::error::No executed tests. Empty and entirely skipped suites are blocked.")
+          counts = f"{len(cases)-skipped} executed, {skipped} skipped"
+          print(("::warning::" if skipped else "") + counts)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(counts, file=out)
+          PY
+          # During a v3.1.0 upgrade the old owner workflow still handles comments.
+          suffix=
+          if git show "$BASE:.github/workflows/owner-review.yml" 2>/dev/null | grep -F '($ok + " risk")' >/dev/null; then
+            suffix=' risk'
+          fi
+          {
+            echo "Once CI is green, compare the diff to the request and specs. Confirm no unapproved behavior, lost coverage or unresolved risk."
+            echo "\`/drift-ok $HEAD_SHA$suffix\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,70 @@
+name: Record owner review
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  actions: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  record:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/drift-ok ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      # Runs on the default branch. Never check out PR code or consume its artifacts.
+      - name: Record owner review after successful CI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORG_REVIEWER_ID: ${{ vars.DRIFT_OWNER_ID }}
+        run: |
+          actor=$(jq -er '
+            (if .repository.owner.type == "User" then (.repository.owner.id | tostring)
+             elif .repository.owner.type == "Organization" then env.ORG_REVIEWER_ID
+             else "" end) as $owner |
+            select(.issue.pull_request and .comment.user.type == "User"
+              and .comment.performed_via_github_app == null and .sender.id == .comment.user.id
+              and (.comment.user.id | type == "number" and tostring == $owner)) |
+            .comment.user.login' "$GITHUB_EVENT_PATH") || { echo "Owner comment required."; exit 1; }
+          number=$(jq -er '.issue.number | numbers' "$GITHUB_EVENT_PATH")
+          branch=$(jq -er '.repository.default_branch' "$GITHUB_EVENT_PATH")
+          repo="repos/$GITHUB_REPOSITORY"
+          for attempt in 1 2 3; do
+            pr=$(gh api "$repo/pulls/$number")
+            if jq -e '.mergeable != null' <<< "$pr" >/dev/null; then break; fi
+            sleep 2
+          done
+          jq -e --arg b "$branch" --arg r "$GITHUB_REPOSITORY" '
+            .state == "open" and .base.ref == $b and .mergeable == true and
+            .head.repo.full_name == $r and (.head.ref | ascii_downcase | startswith("try/") | not)
+          ' <<< "$pr" >/dev/null || { echo "Need a mergeable, same-repo PR to the default branch."; exit 1; }
+          head=$(jq -er '.head.sha | select(test("^[a-f0-9]{40}$"))' <<< "$pr")
+          base=$(jq -er '.base.sha | select(test("^[a-f0-9]{40}$"))' <<< "$pr")
+          merge=$(jq -er '.merge_commit_sha | select(test("^[a-f0-9]{40}$"))' <<< "$pr")
+          posted=$(jq -er --arg ok "/drift-ok $head" '
+            select(.comment.body == $ok) | .comment.created_at | fromdateiso8601
+          ' "$GITHUB_EVENT_PATH") || { echo "Review the latest commit and comment again."; exit 1; }
+
+          # Select the newest run before checking its result. A delayed comment cannot pre-approve CI.
+          title="PR $number head $head base $base"
+          runs=$(gh api "$repo/actions/workflows/openspec-checks.yml/runs?event=pull_request&head_sha=$head&per_page=100")
+          job_path=$(jq -er --arg title "$title" --arg head "$head" --argjson t "$posted" '
+            [.workflow_runs[] | select(.display_title == $title and .event == "pull_request" and .head_sha == $head)]
+            | max_by(.run_number)
+            | select(.status == "completed" and .conclusion == "success" and (.updated_at | fromdateiso8601) < $t)
+            | "runs/\(.id | numbers)/attempts/\(.run_attempt | numbers)/jobs"
+          ' <<< "$runs") || { echo "Wait for current CI to pass, inspect results and post a new comment."; exit 1; }
+          gh api "$repo/actions/$job_path" | jq -e --argjson t "$posted" '
+            [.jobs[] | select(.name == "OpenSpec and tests")] |
+            length == 1 and (.[0] | .status == "completed" and .conclusion == "success"
+              and (.completed_at | fromdateiso8601) < $t)
+          ' >/dev/null || { echo "Missing successful tests before this review."; exit 1; }
+
+          url=$(jq -er '.comment.html_url' "$GITHUB_EVENT_PATH")
+          for sha in "$merge" "$head"; do
+            gh api --silent --method POST "$repo/statuses/$sha" \
+              -f context='Owner drift review' -f state=success -f target_url="$url" \
+              -f description="Reviewed by $actor on PR #$number after CI"
+          done
